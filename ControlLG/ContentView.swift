@@ -56,6 +56,7 @@ struct ContentView: View {
     // MARK: Encabezado
 
     private var statusColor: Color {
+        if tv.searching { return .orange }
         switch tv.state {
         case .connected: return .green
         case .connecting, .waitingPin, .waitingPrompt: return .orange
@@ -86,7 +87,7 @@ struct ContentView: View {
                 .foregroundStyle(.white)
                 .accessibilityLabel("Apagar TV")
             }
-            Text(tv.state == .connected ? "Conectado a \(tv.ip)" : tv.state.text)
+            Text(tv.state == .connected ? "Conectado a \(tv.displayName)" : tv.state.text)
                 .font(.footnote).foregroundStyle(.secondary)
                 .padding(.leading, 4)
         }
@@ -343,56 +344,3 @@ struct TrackpadView: View {
     }
 }
 
-struct SettingsView: View {
-    @EnvironmentObject var tv: TVClient
-    @Environment(\.dismiss) private var dismiss
-    @State private var pin = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("192.168.100.6", text: $tv.ip)
-                        .keyboardType(.decimalPad)
-                        .autocorrectionDisabled()
-                } header: { Text("IP de la TV") } footer: {
-                    Text("Si el router le cambia la IP a la TV, actualízala aquí.")
-                }
-
-                Section {
-                    Text(tv.state == .connected ? "Conectado a \(tv.ip)" : tv.state.text)
-                        .foregroundStyle(.secondary)
-                    Button("Conectar") { tv.connect() }
-                    Button("Emparejar con PIN") { pin = ""; tv.connect(withPin: true) }
-                } header: { Text("Conexión") } footer: {
-                    Text("La primera vez la TV pide aceptar la conexión. Si no tienes control, usa «Emparejar con PIN», o conecta un mouse o teclado USB a la TV y acepta con él.")
-                }
-
-                if tv.state == .waitingPin {
-                    Section("PIN que aparece en la TV") {
-                        TextField("PIN", text: $pin).keyboardType(.numberPad)
-                        Button("Enviar PIN") { tv.sendPin(pin) }
-                    }
-                }
-
-                Section {
-                    Text(tv.clientKey ?? "Aún no emparejado")
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    if tv.clientKey != nil {
-                        Button("Olvidar emparejamiento", role: .destructive) {
-                            tv.clientKey = nil
-                            tv.disconnect()
-                        }
-                    }
-                } header: { Text("Clave guardada") }
-            }
-            .navigationTitle("Conexión")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Listo") { dismiss() } }
-            }
-        }
-    }
-}

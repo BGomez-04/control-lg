@@ -60,11 +60,33 @@ final class TVClient: ObservableObject {
     @Published var ip: String {
         didSet { UserDefaults.standard.set(ip, forKey: "tv.ip") }
     }
+    /// Nombre, modelo e identificador de la TV elegida (si se eligió desde la búsqueda).
+    @Published private(set) var tvName: String? {
+        didSet { UserDefaults.standard.set(tvName, forKey: "tv.name") }
+    }
+    @Published private(set) var tvModel: String? {
+        didSet { UserDefaults.standard.set(tvModel, forKey: "tv.model") }
+    }
+    @Published private(set) var tvUUID: String? {
+        didSet { UserDefaults.standard.set(tvUUID, forKey: "tv.uuid") }
+    }
+    @Published private(set) var searching = false
+
+    var displayName: String { tvName ?? tvModel ?? ip }
+
+    /// Cada TV tiene su propia clave de emparejamiento.
+    private var keyID: String { tvUUID ?? ip }
+    private var keys: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: "tv.keys") as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "tv.keys") }
+    }
 
     var clientKey: String? {
-        get { UserDefaults.standard.string(forKey: "tv.key") }
+        get { keys[keyID] }
         set {
-            UserDefaults.standard.set(newValue, forKey: "tv.key")
+            var k = keys
+            k[keyID] = newValue
+            keys = k
             objectWillChange.send()
         }
     }
@@ -79,7 +101,20 @@ final class TVClient: ObservableObject {
     private var connectTimeout: Task<Void, Never>?
 
     init() {
-        ip = UserDefaults.standard.string(forKey: "tv.ip") ?? "192.168.100.6"
+        let defaults = UserDefaults.standard
+        let savedIP = defaults.string(forKey: "tv.ip") ?? "192.168.100.6"
+        let savedUUID = defaults.string(forKey: "tv.uuid")
+        ip = savedIP
+        tvName = defaults.string(forKey: "tv.name")
+        tvModel = defaults.string(forKey: "tv.model")
+        tvUUID = savedUUID
+        // Versión anterior: una sola clave guardada para la IP configurada.
+        if let legacy = defaults.string(forKey: "tv.key") {
+            var k = defaults.dictionary(forKey: "tv.keys") as? [String: String] ?? [:]
+            if k[savedUUID ?? savedIP] == nil { k[savedUUID ?? savedIP] = legacy }
+            defaults.set(k, forKey: "tv.keys")
+            defaults.removeObject(forKey: "tv.key")
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
         session = URLSession(configuration: config, delegate: TVTrustDelegate(), delegateQueue: nil)
@@ -90,6 +125,11 @@ final class TVClient: ObservableObject {
     // MARK: Conexión
 
     func connect(withPin: Bool = false) {
+        rediscoveryTried = false
+        open(withPin: withPin)
+    }
+
+    private func open(withPin: Bool = false) {
         disconnect()
         usePin = withPin
         retriedWithoutKey = false
@@ -110,6 +150,7 @@ final class TVClient: ObservableObject {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard let self, !Task.isCancelled, self.state == .connecting else { return }
             self.fail("No se pudo conectar. ¿La TV está encendida y en el mismo Wi-Fi? Revisa la IP.")
+            self.rediscover()
         }
     }
 
@@ -124,9 +165,66 @@ final class TVClient: ObservableObject {
     }
 
     func reconnectIfNeeded() {
+        if searching { return }
         switch state {
         case .connected, .connecting, .waitingPin, .waitingPrompt: return
         default: connect()
+        }
+    }
+
+    /// Elige una TV encontrada en la búsqueda y se conecta a ella.
+    func select(_ tv: DiscoveredTV) {
+        // Si la TV elegida es la misma IP que ya estaba emparejada sin identificador, conserva su clave.
+        let oldKey = (tvUUID == nil && ip == tv.ip) ? clientKey : nil
+        ip = tv.ip
+        tvName = tv.name
+        tvModel = tv.model
+        tvUUID = tv.uuid
+        if let oldKey, clientKey == nil { clientKey = oldKey }
+        connect()
+    }
+
+    /// Usa una IP escrita a mano (olvida el nombre y modelo guardados).
+    func useManualIP(_ value: String) {
+        let clean = value.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return }
+        if clean != ip {
+            let oldKey = tvUUID == nil ? nil : clientKey
+            ip = clean
+            tvName = nil
+            tvModel = nil
+            tvUUID = nil
+            if let oldKey, clientKey == nil { clientKey = oldKey }
+        }
+        connect()
+    }
+
+    private var rediscoveryTried = false
+
+    /// Reintenta al tocar un botón sin conexión, sin volver a recorrer la red.
+    private func retryQuietly() {
+        if searching { return }
+        if [TVState.connecting, .waitingPin, .waitingPrompt].contains(state) { return }
+        open()
+    }
+
+    /// Si la TV guardada no responde en su IP, la busca en la red por su identificador.
+    private func rediscover() {
+        guard let uuid = tvUUID, !rediscoveryTried, !searching else { return }
+        rediscoveryTried = true
+        searching = true
+        state = .failed("Buscando \(displayName) en la red…")
+        Task {
+            let found = await Discovery.scan()
+            self.searching = false
+            if let tv = found.first(where: { $0.uuid == uuid }) {
+                self.ip = tv.ip
+                if let name = tv.name { self.tvName = name }
+                if let model = tv.model { self.tvModel = model }
+                self.open()
+            } else {
+                self.state = .failed("No encontré \(self.displayName) en la red. ¿Está encendida y en el mismo Wi-Fi?")
+            }
         }
     }
 
@@ -169,6 +267,7 @@ final class TVClient: ObservableObject {
                         self.fail("Se cortó la conexión con la TV. Toca el punto de estado para reconectar.")
                     } else {
                         self.fail("No se pudo conectar. ¿La TV está encendida y en el mismo Wi-Fi? Revisa la IP.")
+                        self.rediscover()
                     }
                 case .success(let message):
                     switch message {
@@ -199,6 +298,7 @@ final class TVClient: ObservableObject {
                 connectTimeout?.cancel()
                 if let key = payload?["client-key"] as? String { clientKey = key }
                 state = .connected
+                rediscoveryTried = false
                 afterPairing()
                 return
             }
@@ -233,7 +333,7 @@ final class TVClient: ObservableObject {
     func request(_ uri: String, _ payload: [String: Any] = [:],
                  completion: (([String: Any]?, String?) -> Void)? = nil) {
         guard isConnected else {
-            reconnectIfNeeded()
+            retryQuietly()
             return
         }
         nextId += 1
@@ -290,7 +390,7 @@ final class TVClient: ObservableObject {
 
     private func sendPointer(_ text: String) {
         guard isConnected else {
-            reconnectIfNeeded()
+            retryQuietly()
             return
         }
         guard let pointer else {
